@@ -17,6 +17,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from . import cache as _cache
 from . import container
 from .kernels import cpu as cpu_kernel
 from .kernels import cuda as cuda_kernel
@@ -211,19 +212,54 @@ def _assign(root, dotted, tensor):
     setattr(parent, parts[-1], nn.Parameter(tensor, requires_grad=False))
 
 
-def apply_to(model, path, device="cpu", cfg=None, verbose=True, dtype=None):
+def apply_to(model, path, device="cpu", cfg=None, verbose=True, dtype=None,
+             use_cache=None, workers=8):
     """Replace a module tree's weights with packed stores, in place.
 
     `dtype` is the precision the restored tensors take. It defaults to whatever
     the model is already in, which matters because this runs *after* `load`
     has chosen a dtype: restoring everything as fp16 regardless silently undid
     that choice, and a bf16-trained model went back to overflowing.
+
+    `use_cache` controls the decode cache. Entropy decode was ~93% of load
+    time and is deterministic, so the first load decodes once into a
+    memory-mapped sidecar and later loads skip it entirely (measured 20.89s ->
+    0.0122s on a 7B). Set it False to always decode, or EPURE_CACHE=0 in the
+    environment; the cost is disk, roughly twice the container.
+
+    `workers` is the process count for that first decode. The decoder is a
+    Rust extension holding the GIL, so this has to be processes rather than
+    threads (4.68x, against 0.99x for threads).
     """
     if dtype is None:
         dtype = next((p.dtype for p in model.parameters()
                       if p.is_floating_point()), torch.float16)
     header = container.read_header(path)
     group, levels = header["group"], header["levels"]
+
+    if use_cache is None:
+        use_cache = os.environ.get("EPURE_CACHE", "1") != "0"
+    store_cache = None
+    if use_cache:
+        try:
+            store_cache = _cache.open_cache(path)
+            if store_cache is None:
+                if verbose:
+                    print("  epure: no cache, decoding once", flush=True)
+                _cache.build(path, workers=workers)
+                # Reopen as a mapping rather than keeping what build() decoded:
+                # holding every tensor in host RAM at once adds a peak the size
+                # of the cache, where the mapping is paged in per tensor and
+                # comes off the page cache we just filled anyway.
+                store_cache = _cache.open_cache(path)
+            elif verbose:
+                print("  epure: using decode cache", flush=True)
+        except (OSError, MemoryError) as e:
+            # A cache is an optimisation. If the disk is full or read-only in a
+            # way the path check missed, decode normally rather than refusing
+            # to load a model that would otherwise work.
+            print(f"  epure: cache unavailable ({e}), decoding", flush=True)
+            store_cache = None
     n_packed = n_dense = 0
     embed_store = None
     holders = []
@@ -243,9 +279,17 @@ def apply_to(model, path, device="cpu", cfg=None, verbose=True, dtype=None):
             cb = np.frombuffer(container.read_blob(f, t["cb"]), np.float32).copy()
             scale = np.frombuffer(container.read_blob(f, t["scale"]), np.float16
                                   ).reshape(t["scale_shape"]).copy()
-            idx = container.rans_decode(container.read_blob(f, t["idx"]),
-                                        t["chunks"], t["counts"])
-            store = PackedWeight(t["shape"], _pack4(idx, levels), scale, cb,
+            packed = store_cache.get(name) if store_cache is not None else None
+            if packed is None:
+                packed = _pack4(container.rans_decode(
+                    container.read_blob(f, t["idx"]), t["chunks"], t["counts"]),
+                    levels)
+            else:
+                # Copy out of the mapping: the store keeps this for the life of
+                # the model, and a view would pin the mapping and read from a
+                # file the caller is free to delete.
+                packed = np.array(packed, copy=True)
+            store = PackedWeight(t["shape"], packed, scale, cb,
                                  group, levels).to(device)
 
             mod_name = name[:-7] if name.endswith(".weight") else name
@@ -300,6 +344,8 @@ def apply_to(model, path, device="cpu", cfg=None, verbose=True, dtype=None):
             print("  tied lm_head -> embedding store")
     if holders:
         model._epure_holders = holders
+    if store_cache is not None:
+        store_cache.close()
     if verbose:
         print(f"  {n_packed} packed + {n_dense} dense tensors from {path}")
     return model
@@ -370,7 +416,7 @@ def _runtime_dtype(cfg, device):
     return chosen
 
 
-def load(path, device=None):
+def load(path, device=None, use_cache=None, workers=8):
     """Load a `.ebin` as a model, from a local path or a HF repo id.
 
     Returns (model, tokenizer).
@@ -411,5 +457,6 @@ def load(path, device=None):
     chosen_dtype = _runtime_dtype(cfg, device)
     model = model.to(dtype=chosen_dtype)
 
-    apply_to(model, path, device=device, cfg=cfg, dtype=chosen_dtype)
+    apply_to(model, path, device=device, cfg=cfg, dtype=chosen_dtype,
+             use_cache=use_cache, workers=workers)
     return model.eval(), tok
