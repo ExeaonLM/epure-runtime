@@ -7,6 +7,50 @@ no measurement behind it does not appear here.
 This file describes the **runtime**. The compressor is not part of this package
 and its internals are not documented here.
 
+## 0.2.5
+
+**Decode once, not on every load.**
+
+Entropy decode was ~93% of load time, and it is deterministic: the container is
+frozen, so it reproduced byte-identical indices on every start. That work was
+being repeated for no gain.
+
+The first load now decodes across processes and writes the packed indices to a
+`.ecache` sidecar. Later loads memory-map it and skip decode entirely.
+
+Measured end-to-end on a 7B, A100-40GB, 24 generated tokens:
+
+| | |
+|---|---|
+| cache off (cold) | 122.53 s |
+| cache build (first load, 8 processes) | 36.70 s |
+| cache warm | **2.65 s** |
+| speedup, warm vs cold | **46.2x** |
+| `.ebin` 1.79 GB to `.ecache` | 3.55 GB (1.98x on disk) |
+
+Threads were tried first and gained nothing measurable (0.99x): the decoder is
+a Rust extension that holds the GIL, so it had to be processes (4.68x on decode
+alone).
+
+The `.ebin` keeps its entropy coding. It is what gets downloaded, and the cache
+is a local artifact, not a replacement -- deleting it costs a rebuild.
+
+The trade is disk, roughly twice the container. `EPURE_CACHE=0`, or
+`load(..., use_cache=False)`, opts out. Where the container sits on a read-only
+mount the cache falls back to `~/.cache/epure` keyed by fingerprint, rather
+than silently doing nothing.
+
+**Correctness.** A cache that is subtly wrong would be worse than the wait it
+removes, because nothing downstream would announce it. So: caches are tied to
+their container by a digest of the header plus file size and refused rather
+than served when they do not match; they are written to a temporary file and
+renamed, so a killed process cannot leave a half-written cache that the next
+load trusts; and the check that gates this release generates from a cached and
+an uncached load and compares token ids exactly (identical).
+
+On platforms without `fork`, decode stays serial rather than triggering a
+re-import of the caller from inside a library call. Slower, not wrong.
+
 ## 0.2.4
 
 **Run the model in the precision it was trained in.**
